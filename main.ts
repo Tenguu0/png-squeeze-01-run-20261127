@@ -83,13 +83,13 @@ function decodePng(bytes) {
     at += 12 + len;
     if (type === 'IHDR') {
       const dv = new DataView(data.buffer, data.byteOffset, 13);
-      header = { width: dv.getUint32(0), height: dv.getUint32(4), colourType: data[9] };
+      header = { width: dv.getUint32(0), height: dv.getUint32(4), bitDepth: data[8], colourType: data[9] };
     } else if (type === 'PLTE') palette = data;
     else if (type === 'tRNS') trns = data;
     else if (type === 'IDAT') idat.push(data);
     else if (type === 'IEND') break;
   }
-  const { width, height, colourType } = header;
+  const { width, height, bitDepth, colourType } = header;
   const bpp = CHANNELS[colourType];
   const stride = width * bpp;
   const expected = height * (stride + 1);
@@ -149,7 +149,7 @@ function decodePng(bytes) {
       rgba[d] = lut[e * 4]; rgba[d + 1] = lut[e * 4 + 1]; rgba[d + 2] = lut[e * 4 + 2]; rgba[d + 3] = lut[e * 4 + 3];
     }
   }
-  return { width, height, rgba };
+  return { width, height, bitDepth, colourType, rgba };
 }
 
 // ---------------------------------------------------------------- filters
@@ -683,10 +683,30 @@ function deflateBest(data) {
 }
 
 // ---------------------------------------------------------------- main
+// Per-instance pipeline (deterministic, fixed work budgets):
+//   decode PNG -> validate 1280x720 RGBA 8-bit -> colour-type reduction
+//   -> per-row filter search -> optimal-parse deflate (zlib-9 fallback).
+// No clock, environment or random input is read; identical inputs give
+// byte-identical outputs.
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+// Input-validation gate: every instance is a 1280x720 RGBA 8-bit screenshot
+// (stored PNG, colour type 6). The decoder always expands to RGBA 8-bit, so
+// these checks are O(1) and never change output bytes for a valid instance.
+function validateImage(id, image) {
+  if (image.width !== 1280 || image.height !== 720) {
+    throw new Error(`instance ${id}: expected 1280x720 image, got ${image.width}x${image.height}`);
+  }
+  if (image.bitDepth !== 8 || image.colourType !== 6) {
+    throw new Error(`instance ${id}: expected RGBA 8-bit input (colour type 6, bit depth 8), got colour type ${image.colourType}, bit depth ${image.bitDepth}`);
+  }
+  if (image.rgba.length !== 1280 * 720 * 4) {
+    throw new Error(`instance ${id}: expected 1280*720*4 RGBA bytes, got ${image.rgba.length}`);
+  }
+}
 for (const id of readdirSync(I).sort()) {
   const image = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
+  validateImage(id, image);
   const best = screenCheap(image.rgba, image.width, image.height);
   const idat = deflateBest(best.data);
   const chunks = [['IHDR', ihdrOf(image.width, image.height, best.form.colourType)]];
